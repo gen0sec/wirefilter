@@ -5,13 +5,14 @@ use std::alloc::System;
 #[global_allocator]
 static A: System = System;
 
-use criterion::{Bencher, Criterion, criterion_group, criterion_main};
+use criterion::{Bencher, BenchmarkId, Criterion, criterion_group, criterion_main};
 use std::clone::Clone;
 use std::fmt::Debug;
 use std::net::IpAddr;
 use wirefilter::{
-    Bytes, ExecutionContext, FilterAst, FunctionArgs, GetType, LhsValue, SchemeBuilder,
-    SimpleFunctionArgKind, SimpleFunctionDefinition, SimpleFunctionImpl, SimpleFunctionParam, Type,
+    Bytes, DefaultCompiler, ExecutionContext, Filter, FilterAst, FunctionArgs, GetType, LhsValue,
+    LowerFunction, MemoCompiler, SchemeBuilder, SimpleFunctionArgKind, SimpleFunctionDefinition,
+    SimpleFunctionImpl, SimpleFunctionParam, Type, UrlDecodeFunction,
 };
 
 fn lowercase<'a>(args: FunctionArgs<'_, 'a>) -> Option<LhsValue<'a>> {
@@ -241,6 +242,165 @@ fn bench_string_function_comparison(c: &mut Criterion) {
     .run(c)
 }
 
+/// N filters share `lower(url_decode(x, "r"))`. Each iteration sets the field
+/// (which drops the cache) and runs every filter, so the memoized variant pays
+/// for one evaluation of the shared call per iteration, not N.
+fn bench_memo_shared_call(c: &mut Criterion) {
+    let mut builder = SchemeBuilder::new();
+    builder.add_field("x", Type::Bytes).unwrap();
+    builder
+        .add_function("lower", LowerFunction::default())
+        .unwrap();
+    builder
+        .add_function("url_decode", UrlDecodeFunction::default())
+        .unwrap();
+    let scheme = builder.build();
+    let value = "%2561dmin%252F..%252F..%252FETC%252Fpasswd%3Cscript%3E";
+
+    let mut group = c.benchmark_group("memo_shared_call");
+    for n in [1usize, 4, 16, 64] {
+        let exprs: Vec<String> = (0..n)
+            .map(|i| format!(r#"lower(url_decode(x, "r")) contains "needle{i}""#))
+            .collect();
+        let field = scheme.get_field("x").unwrap();
+
+        let mut default = DefaultCompiler::<()>::new();
+        let filters: Vec<Filter> = exprs
+            .iter()
+            .map(|e| scheme.parse(e).unwrap().compile_with_compiler(&mut default))
+            .collect();
+        let mut ctx = ExecutionContext::new(&scheme);
+        group.bench_with_input(BenchmarkId::new("default", n), &n, |b, _| {
+            b.iter(|| {
+                ctx.set_field_value(field, value).unwrap();
+                filters.iter().filter(|f| f.execute(&ctx).unwrap()).count()
+            })
+        });
+
+        let mut memo = MemoCompiler::<()>::new();
+        let filters: Vec<Filter> = exprs
+            .iter()
+            .map(|e| scheme.parse(e).unwrap().compile_with_compiler(&mut memo))
+            .collect();
+        let layout = memo.layout();
+        let mut ctx = ExecutionContext::new_with_memo(&scheme, &layout);
+        group.bench_with_input(BenchmarkId::new("memo", n), &n, |b, _| {
+            b.iter(|| {
+                ctx.set_field_value(field, value).unwrap();
+                filters.iter().filter(|f| f.execute(&ctx).unwrap()).count()
+            })
+        });
+    }
+    group.finish();
+}
+
+/// One filter per field, each running `lower(url_decode(xi, "r"))`. Each
+/// iteration sets the first field only and runs every filter, so the memoized
+/// variant recomputes one call and reuses the rest.
+fn bench_memo_set_one_field(c: &mut Criterion) {
+    let mut builder = SchemeBuilder::new();
+    for i in 0..8 {
+        builder.add_field(format!("x{i}"), Type::Bytes).unwrap();
+    }
+    builder
+        .add_function("lower", LowerFunction::default())
+        .unwrap();
+    builder
+        .add_function("url_decode", UrlDecodeFunction::default())
+        .unwrap();
+    let scheme = builder.build();
+    let value = "%2561dmin%252F..%252F..%252FETC%252Fpasswd%3Cscript%3E";
+    let exprs: Vec<String> = (0..8)
+        .map(|i| format!(r#"lower(url_decode(x{i}, "r")) contains "needle""#))
+        .collect();
+    let first = scheme.get_field("x0").unwrap();
+
+    let mut group = c.benchmark_group("memo_set_one_field");
+
+    let mut default = DefaultCompiler::<()>::new();
+    let filters: Vec<Filter> = exprs
+        .iter()
+        .map(|e| scheme.parse(e).unwrap().compile_with_compiler(&mut default))
+        .collect();
+    let mut ctx = ExecutionContext::new(&scheme);
+    for f in scheme.fields() {
+        ctx.set_field_value(f, value).unwrap();
+    }
+    group.bench_function("default", |b| {
+        b.iter(|| {
+            ctx.set_field_value(first, value).unwrap();
+            filters.iter().filter(|f| f.execute(&ctx).unwrap()).count()
+        })
+    });
+
+    let mut memo = MemoCompiler::<()>::new();
+    let filters: Vec<Filter> = exprs
+        .iter()
+        .map(|e| scheme.parse(e).unwrap().compile_with_compiler(&mut memo))
+        .collect();
+    let layout = memo.layout();
+    let mut ctx = ExecutionContext::new_with_memo(&scheme, &layout);
+    for f in scheme.fields() {
+        ctx.set_field_value(f, value).unwrap();
+    }
+    group.bench_function("memo", |b| {
+        b.iter(|| {
+            ctx.set_field_value(first, value).unwrap();
+            filters.iter().filter(|f| f.execute(&ctx).unwrap()).count()
+        })
+    });
+    group.finish();
+}
+
+/// ~16 KiB inputs through the builtin `url_decode` and `lower`.
+fn bench_decode_lower_16k(c: &mut Criterion) {
+    let mut builder = SchemeBuilder::new();
+    builder.add_field("x", Type::Bytes).unwrap();
+    builder
+        .add_function("lower", LowerFunction::default())
+        .unwrap();
+    builder
+        .add_function("url_decode", UrlDecodeFunction::default())
+        .unwrap();
+    let scheme = builder.build();
+    let field = scheme.get_field("x").unwrap();
+
+    let plain = "abcdefghij/klmnop?q=rstuvwxyz&".repeat(16 * 1024 / 30);
+    let escaped = "ab%20cd+ef%2Fgh%3Cscript%3E&".repeat(16 * 1024 / 28);
+    let lower_in = "example.org/some/lowercase/path?".repeat(16 * 1024 / 32);
+    let mixed_in = "Example.ORG/Some/MixedCase/Path?".repeat(16 * 1024 / 32);
+
+    let cases: [(&str, &str, &str); 6] = [
+        ("url_decode/no_escapes", r#"url_decode(x) == "n""#, &plain),
+        ("url_decode/escapes", r#"url_decode(x) == "n""#, &escaped),
+        (
+            "url_decode_r/no_escapes",
+            r#"url_decode(x, "r") == "n""#,
+            &plain,
+        ),
+        (
+            "url_decode_r/escapes",
+            r#"url_decode(x, "r") == "n""#,
+            &escaped,
+        ),
+        ("lower/already_lower", r#"lower(x) == "n""#, &lower_in),
+        ("lower/mixed", r#"lower(x) == "n""#, &mixed_in),
+    ];
+
+    let mut group = c.benchmark_group("fast_paths_16k");
+    for (name, expr, input) in cases {
+        let filter = scheme.parse(expr).unwrap().compile();
+        let mut ctx = ExecutionContext::new(&scheme);
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                ctx.set_field_value(field, input).unwrap();
+                filter.execute(&ctx).unwrap()
+            })
+        });
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = field_benchmarks;
     config = Criterion::default();
@@ -250,6 +410,9 @@ criterion_group! {
         bench_string_comparisons,
         bench_string_matches,
         bench_string_function_comparison,
+        bench_memo_shared_call,
+        bench_memo_set_one_field,
+        bench_decode_lower_16k,
 }
 
 criterion_main!(field_benchmarks);
