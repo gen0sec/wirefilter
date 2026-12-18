@@ -10,14 +10,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.6"
+version = "0.7.7"
 authors = ["Cloudflare <oss@cloudflare.com>"]
 edition = "2024"
 publish = true
 
 [workspace.dependencies]
 backtrace = "0.3.76"
-base64 = "0.21"
+base64 = "0.23"
 cbindgen = "0.29.2"
 cfg-if = "1.0.4"
 cidr = { version = "0.2.3", features = ["serde"] }
