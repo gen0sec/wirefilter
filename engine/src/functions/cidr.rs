@@ -1,4 +1,6 @@
-use crate::{FunctionArgs, FunctionDefinition, LhsValue, Type};
+use crate::{
+    FunctionArgInvalidConstantError, FunctionArgs, FunctionDefinition, LhsValue, RhsValue, Type,
+};
 use std::iter;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -27,12 +29,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// * `ipv4_network_bits`: An integer specifying the number of leading bits that represent the network
 ///   portion for an **IPv4** address. This value defines the equivalent of an IPv4 subnet mask.
 ///   - **Type:** `Integer`
-///   - **Constraint:** Must be between `1` and `32`.
+///   - **Constraint:** Must be between `1` and `32`. Any other value is rejected when the
+///     expression is parsed.
 ///
 /// * `ipv6_network_bits`: An integer specifying the number of leading bits that represent the network
 ///   portion for an **IPv6** address. This value defines the equivalent of an IPv6 prefix length.
 ///   - **Type:** `Integer`
-///   - **Constraint:** Must be between `1` and `128`.
+///   - **Constraint:** Must be between `1` and `128`. Any other value is rejected when the
+///     expression is parsed.
 ///
 /// # Returns
 ///
@@ -74,12 +78,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// **3. Blocking all traffic originating from a specific IPv4 subnet:**
 ///
 /// ```text
-/// (ip.src in { "192.168.1.0/24" }) or (cidr(ip.src, 24, 0) eq 10.0.0.0)
+/// (ip.src in { "192.168.1.0/24" }) or (cidr(ip.src, 24, 64) eq 10.0.0.0)
 /// ```
 /// *Explanation:* This example shows how to combine `in` operator with `cidr`. It would block
 /// traffic from the `192.168.1.0/24` subnet directly or if the source IP address, when truncated
-/// to a `/24`, matches `10.0.0.0`. Note that for `cidr` on IPv4, `ipv6_network_bits` can be
-/// set to `0` as it will be ignored by the engine.
+/// to a `/24`, matches `10.0.0.0`. The `ipv6_network_bits` value is ignored for an IPv4 address,
+/// but it must still be between `1` and `128`.
 #[derive(Debug, Default)]
 pub struct CIDRFunction {}
 
@@ -144,6 +148,23 @@ fn cidr_impl<'a>(args: FunctionArgs<'_, 'a>) -> Option<LhsValue<'a>> {
     }
 }
 
+fn check_bit_count(
+    param: &super::FunctionParam<'_>,
+    name: &str,
+    max: i64,
+) -> Result<(), super::FunctionParamError> {
+    match param {
+        super::FunctionParam::Constant(RhsValue::Int(bits)) if (1..=max).contains(bits) => Ok(()),
+        super::FunctionParam::Constant(RhsValue::Int(bits)) => {
+            Err(FunctionArgInvalidConstantError::new(format!(
+                "{name} must be between 1 and {max}, got {bits}"
+            ))
+            .into())
+        }
+        _ => unreachable!("kind and type are checked before the bit count"),
+    }
+}
+
 impl FunctionDefinition for CIDRFunction {
     fn is_pure(&self) -> bool {
         true
@@ -168,12 +189,14 @@ impl FunctionDefinition for CIDRFunction {
                     .arg_kind()
                     .expect(super::FunctionArgKind::Literal)?;
                 next_param.expect_val_type(iter::once(Type::Int.into()))?;
+                check_bit_count(next_param, "ipv4_network_bits", 32)?;
             }
             2 => {
                 next_param
                     .arg_kind()
                     .expect(super::FunctionArgKind::Literal)?;
                 next_param.expect_val_type(iter::once(Type::Int.into()))?;
+                check_bit_count(next_param, "ipv6_network_bits", 128)?;
             }
             _ => unreachable!(),
         }
@@ -373,6 +396,51 @@ mod test {
         ]
         .into_iter();
         assert_eq!(cidr_impl(&mut args_err_ipv6_prefix), None);
+    }
+
+    // --- Bit-count range, checked when the rule is parsed ---
+
+    fn scheme() -> crate::Scheme {
+        let mut builder = crate::SchemeBuilder::new();
+        builder.add_field("ip.src", Type::Ip).unwrap();
+        builder
+            .add_function("cidr", CIDRFunction::default())
+            .unwrap();
+        builder.build()
+    }
+
+    fn parse_err(v4: i64, v6: i64) -> Option<String> {
+        let expr = format!("cidr(ip.src, {v4}, {v6}) eq 192.168.1.0");
+        scheme().parse(&expr).err().map(|e| e.to_string())
+    }
+
+    #[test]
+    fn test_cidr_accepts_bit_count_bounds() {
+        for (v4, v6) in [(1, 64), (32, 64), (24, 1), (24, 128)] {
+            assert_eq!(parse_err(v4, v6), None, "cidr(ip.src, {v4}, {v6})");
+        }
+    }
+
+    #[test]
+    fn test_cidr_rejects_ipv4_bit_count_out_of_range() {
+        for v4 in [0, 33, -1] {
+            let err = parse_err(v4, 64).unwrap_or_else(|| panic!("{v4} was accepted"));
+            assert!(
+                err.contains("ipv4_network_bits must be between 1 and 32"),
+                "{v4}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cidr_rejects_ipv6_bit_count_out_of_range() {
+        for v6 in [0, 129, -1] {
+            let err = parse_err(24, v6).unwrap_or_else(|| panic!("{v6} was accepted"));
+            assert!(
+                err.contains("ipv6_network_bits must be between 1 and 128"),
+                "{v6}: {err}"
+            );
+        }
     }
 
     // --- Argument count panics ---
