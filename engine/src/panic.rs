@@ -103,7 +103,7 @@ fn record_backtrace(info: &std::panic::PanicHookInfo<'_>, bt: &mut String) {
     } else {
         ("<unknown>", 0)
     };
-    let payload = if let Some(payload) = info.payload().downcast_ref::<&str>() {
+    let payload: &str = if let Some(payload) = info.payload().downcast_ref::<&str>() {
         payload
     } else if let Some(payload) = info.payload().downcast_ref::<String>() {
         payload
